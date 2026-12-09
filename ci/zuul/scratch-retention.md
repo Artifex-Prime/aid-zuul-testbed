@@ -1,7 +1,8 @@
 # Scratch registry retention (#1817)
 
 This is the AIDepartment half of the accepted design. It is **not a live rollout**.
-The orchestrator owns ThunderBox and trusted `aid-zuul-config`; neither is changed here.
+ThunderBox is the admin's ([Who does what](../../deploy/thunderbox/build-farm.md#running-the-farm)),
+and Kristóf merges trusted `aid-zuul-config`; neither is changed here.
 `CI_SCRATCH_LIFECYCLE=1` activates owned naming/journaling/deletion. Until coordinated
 activation, image naming and manifest retention retain their previous behavior. Gate
 image jobs nevertheless share the single job-wide `aid-scratch-registry` semaphore.
@@ -40,6 +41,14 @@ Cleanup post-runs use the job's post-timeout and can be interrupted, so cleanup
 success cannot be the only interlock: trusted admission MUST recover before the next
 producer. Node loss may also prevent the cleanup post-run entirely.
 
+The candidates ([`publish.md`](publish.md), "Promotion") are the deliberate exception. Gate's `aid-images` copies
+a release change's checked images to `candidate/aid/<name>` (#2556), outside its attempt's repositories, so that its
+cleanup leaves them for `post` to promote minutes later; `post` removes them after its record
+(`release-candidate.mjs forget`). Gate's other image jobs copy theirs to `candidate/image/<name>` (#2593); each such
+copy removes that image's candidates older than `retention_days` of `ci/image-promotion.json`
+(`image-candidate.mjs keep`). Maintenance must not treat `candidate/*` as an orphaned private manifest. Losing one in a
+reset fails no gate: `post` then finds no candidate.
+
 ## Operator hook contract
 
 Install `/usr/local/libexec/aid-scratch-control` on image nodes, backed by trusted
@@ -52,12 +61,18 @@ Its commands receive `CI_SCRATCH_REGISTRY`, `CI_SCRATCH_STATE`, `GITHUB_RUN_ID`,
   fence leftover writers/consumers, recover orphaned private manifests and partial
   uploads, reclaim blobs, restore registry health/writes, and only then authorize
   this new attempt. Gate calls it before any image push. Trusted post pre-run must
-  call it once before build (not again in push/record).
+  call it once before build (not again in push/record). A failed `admit` (the
+  janitor's HTTP 503: it could not decide, e.g. a Zuul status read timed out) admits
+  and records nothing, so gate asks again every 15 s for up to 10 minutes before it
+  fails the job (`ci/zuul/gate.sh`, #2955); a refusal (HTTP 4xx) fails it at once.
 - `fence`: stop/cancel this attempt's BuildKit writers and wait until they cannot
   commit an upload, and stop/wait for its check/pusher consumers. It must not merely
   kill the SSH client or inspect an idle queue. Only then authorize manifest deletion.
   Gate cleanup post-run calls it; trusted post cleanup post-run uses the same script/hook.
   Repeated fencing must be idempotent. Failure leaves maintenance admission closed.
+  A failed `fence` (the janitor's HTTP 5xx: it could not decide) is asked again every
+  15 s for up to 10 minutes before the cleanup fails closed (`scratch-cleanup.sh`,
+  #2957); a refusal (HTTP 4xx) or any other error fails it at once.
 
 Each command atomically writes `$CI_SCRATCH_STATE/admission.json` only after success:
 
@@ -96,7 +111,8 @@ stopped. Keep durable maintenance failure state outside the disposable job pod.
    request the **same tenant** job semaphore `aid-scratch-registry` (max 1). AID declares
    it; do not define a conflicting second semaphore. Use job-wide semaphores, not a
    run-playbook-only lock. Post's trusted pre-run invokes `admit` with the durable state
-   env above; its cleanup post-run (`cleanup: true`) invokes `ci/zuul/scratch-cleanup.sh <zuul.build>` with
+   env above, asking again on the janitor's HTTP 5xx as gate does (every 15 s for up to
+   10 minutes, #2957) and never on a refusal; its cleanup post-run (`cleanup: true`) invokes `ci/zuul/scratch-cleanup.sh <zuul.build>` with
    the same env, after all build/push/record playbooks. Ensure the node image carries
    the control hook and credentials needed only by the trusted controller. Inspect
    Zuul's effective inherited job: child cleanup post-run executes before parent cleanup.

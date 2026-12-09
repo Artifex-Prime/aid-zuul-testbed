@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Zuul's infrastructure images, the job aid-publish-images in post (ci/zuul/publish.md, #1650): on a merge into main
-# that changes an image's inputs (ci/zuul/publish/images.mjs), it is built, checked and published through the pusher,
-# with the commands gate checks it with (ci/zuul/gate.sh's farm-worker and zuul-node-image):
+# that changes an image's inputs (ci/zuul/publish/images.mjs), the gate's candidate of this tree is promoted (#2593,
+# ci/image-candidate.mjs) and published through the pusher. Only without one, and while ci/image-promotion.json allows
+# it, it is built and checked here, with the commands gate checks it with (ci/zuul/gate.sh's farm-worker and
+# zuul-node-image):
 #
 #   zuul-node          aid/zuul-node:ubuntu26.04-<commit>, the PR node's, and aid/zuul-node:post-ubuntu26.04-<commit>,
 #                      the post node's and the gate image node's (ci/zuul-node-image.mjs)
 #   build-farm-worker  aid/build-farm-worker:<swift>-ubuntu26.04-<commit>, the build farm's workers'
 #                      (ci/build-farm-worker.mjs)
+#   psionic-zuul-worker aid/psionic-zuul-worker:ubuntu26.04-<commit>, the Psionic KVM Zuul worker
+#                      (ci/psionic-worker-image.mjs)
 #
-#   ci/zuul/publish/images.sh build   which images publish; each built, checked, and pushed by digest to the scratch
-#                                     registry
+#   ci/zuul/publish/images.sh build   which images publish; each promoted from the gate's candidate into this job's
+#                                     scratch repository, or else built, checked and pushed there by digest
 #   ci/zuul/publish/images.sh push    each checked image through the pusher (Zuul's token: CI_PUBLISH_TOKEN_FILE); one
 #                                     that fails leaves the others published, and fails the job
 #
@@ -27,21 +31,48 @@ images=$ZUUL_STATE/images
 case $stage in
   build)
     mkdir -p "$images"
-    for name in zuul-node build-farm-worker; do
+    date +%s > "$images/started-at"
+    for name in zuul-node build-farm-worker psionic-zuul-worker; do
       outputs "$images/$name.policy" node ci/zuul/publish/images.mjs "$name"
       [ "$(output "$images/$name.policy" publish)" = true ] || continue
       repository=$(output "$images/$name.policy" repository)
-      echo "== $name: build and check"
-      # Each line of the list: <repository> <scratch image by digest> <tag>, one per image to publish.
+      # Each line of the list: <repository> <scratch image by digest> <tag>, one per image to publish. The tags are this
+      # commit's, whichever tree-identical gate run built the images.
       case $name in
         zuul-node)
-          outputs "$images/$name" node ci/zuul-node-image.mjs build
-          printf '%s %s %s\n' "$repository" "$(output "$images/$name" image)" "$(output "$images/$name" version)" \
-            "$repository" "$(output "$images/$name" post_image)" "$(output "$images/$name" post_version)" >> "$images/list"
+          outputs "$images/$name.tags" node ci/zuul-node-image.mjs tags
+          if promoted "$images/$name.promoted" zuul-node zuul-post-node; then
+            echo "== $name: promoted the gate's images"
+            node_image=$(output "$images/$name.promoted" zuul-node) post_image=$(output "$images/$name.promoted" zuul-post-node)
+          else
+            echo "== $name: build and check"
+            outputs "$images/$name" node ci/zuul-node-image.mjs build
+            node_image=$(output "$images/$name" image) post_image=$(output "$images/$name" post_image)
+          fi
+          printf '%s %s %s\n' "$repository" "$node_image" "$(output "$images/$name.tags" version)" \
+            "$repository" "$post_image" "$(output "$images/$name.tags" post_version)" >> "$images/list"
           ;;
         build-farm-worker)
-          outputs "$images/$name" node ci/build-farm-worker.mjs build
-          printf '%s %s %s\n' "$repository" "$(output "$images/$name" image)" "$(output "$images/$name" version)" >> "$images/list"
+          if promoted "$images/$name.promoted" build-farm-worker; then
+            echo "== $name: promoted the gate's image"
+            image=$(output "$images/$name.promoted" build-farm-worker)
+          else
+            echo "== $name: build and check"
+            outputs "$images/$name" node ci/build-farm-worker.mjs build
+            image=$(output "$images/$name" image)
+          fi
+          printf '%s %s %s\n' "$repository" "$image" "$(node ci/build-farm-worker.mjs version)" >> "$images/list"
+          ;;
+        psionic-zuul-worker)
+          if promoted "$images/$name.promoted" psionic-zuul-worker; then
+            echo "== $name: promoted the gate's image"
+            image=$(output "$images/$name.promoted" psionic-zuul-worker)
+          else
+            echo "== $name: build and check"
+            outputs "$images/$name" node ci/psionic-worker-image.mjs build
+            image=$(output "$images/$name" image)
+          fi
+          printf '%s %s %s\n' "$repository" "$image" "$(node ci/psionic-worker-image.mjs version)" >> "$images/list"
           ;;
       esac
     done
@@ -54,18 +85,40 @@ case $stage in
   push)
     : "${CI_PUBLISH_TOKEN_FILE:?push needs the pusher token}"
     [ -f "$images/list" ] || { echo "Nothing to publish."; exit 0; }
-    export CI_PUBLISH_TIMEOUT_SECONDS=${CI_PUBLISH_TIMEOUT_SECONDS:-3600}
+    [ -f "$images/started-at" ] || date +%s > "$images/started-at"
+    total=$(wc -l < "$images/list" | tr -d '[:space:]')
+    pushed=0
+    budget_exhausted=0
+    budget_reason=""
     failed=()
     # Each image on its own: one that fails leaves the others published, and fails the job at the end.
+    # At most 4 copies (default 900 s each, ci/zuul/publish/budget.mjs) fit inside the 2-hour job timeout (#2482).
     while read -r repository image version; do
+      [ -n "$repository" ] || continue
+      if [ "$budget_exhausted" -eq 1 ]; then
+        failed+=("$repository:$version")
+        continue
+      fi
+      node ci/zuul/publish/budget.mjs check --job images --stage push --started-at "$(cat "$images/started-at")" > "$images/budget"
+      if [ "$(output "$images/budget" can_start)" != true ]; then
+        budget_exhausted=1
+        budget_reason=$(output "$images/budget" reason)
+        failed+=("$repository:$version")
+        continue
+      fi
+      copy_timeout=$(output "$images/budget" timeout)
       echo "== $repository:$version: publish"
-      if outputs "$images/published" env IMAGE="$image" VERSION="$version" REPOSITORY="$repository" node ci/publish-image.mjs < /dev/null; then
+      if outputs "$images/published" env CI_PUBLISH_TIMEOUT_SECONDS="$copy_timeout" IMAGE="$image" VERSION="$version" REPOSITORY="$repository" node ci/publish-image.mjs < /dev/null; then
         published=$(output "$images/published" digest)
+        pushed=$((pushed + 1))
         echo "Published \`$repository:$version@$published\` (on ThunderBox \`127.0.0.1:5000/$repository:$version@$published\`): pin it by digest where it is deployed." >> "$GITHUB_STEP_SUMMARY"
       else
         failed+=("$repository:$version")
       fi
     done < "$images/list"
+    if [ "$budget_exhausted" -eq 1 ]; then
+      echo "images push: stopped after $pushed of $total image(s) (${budget_reason})." >&2
+    fi
     if [ ${#failed[@]} -gt 0 ]; then
       echo "Not published: ${failed[*]} (ci/zuul/publish.md, \"Running a publishing job again\")." >&2
       exit 1

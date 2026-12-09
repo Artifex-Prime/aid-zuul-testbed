@@ -10,8 +10,9 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { farmWorkerPaths, zuulNodePaths } from "../../affected.mjs";
+import { farmWorkerPaths, psionicWorkerPaths, zuulNodePaths } from "../../affected.mjs";
 import { REPOSITORY as WORKER } from "../../build-farm-worker.mjs";
+import { REPOSITORY as PSIONIC_WORKER } from "../../psionic-worker-image.mjs";
 import { publishesHere } from "../../publisher.mjs";
 import { REPOSITORY as NODE } from "../../zuul-node-image.mjs";
 
@@ -19,6 +20,7 @@ export const IMAGES = {
   // The PR node's and the post node's images, both from deploy/zuul/node/image/ (ci/zuul-node-image.mjs).
   "zuul-node": { repository: NODE, inputs: zuulNodePaths },
   "build-farm-worker": { repository: WORKER, inputs: farmWorkerPaths },
+  "psionic-zuul-worker": { repository: PSIONIC_WORKER, inputs: psionicWorkerPaths },
 };
 
 /** The files the push changed: every file of the new commit for a branch's first push. */

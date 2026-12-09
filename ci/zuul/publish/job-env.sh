@@ -21,6 +21,9 @@ done
 [[ $ZUUL_NEWREV =~ ^[0-9a-f]{40}$ && $ZUUL_OLDREV =~ ^[0-9a-f]{40}$ ]] || { echo "job-env: the push has no commit range" >&2; exit 2; }
 [ "$(git rev-parse HEAD)" = "$ZUUL_NEWREV" ] || { echo "job-env: the checkout is not $ZUUL_NEWREV" >&2; exit 2; }
 
+# Every Bazel of the job takes its downloads from the CI download store alone (ci/downloads.py, #2555): post fetches
+# nothing from the internet.
+python3 ci/downloads.py prepare --pipeline "$ZUUL_PIPELINE" >&2
 export CI_SYSTEM=zuul
 export CI_RUNNER=self-hosted ARC=true
 export GITHUB_REPOSITORY=kristofk/AIDepartment GITHUB_SERVER_URL=https://github.com
@@ -69,6 +72,152 @@ if [ -n "${CI_GITHUB_TOKEN_FILE:-}" ]; then
     '!f() { [ "$1" = get ] || exit 0; echo username=x-access-token; printf "password=%s\n" "$(cat "$CI_GITHUB_TOKEN_FILE")"; }; f'
 fi
 
+# retry <command...>: a publishing step that reaches another service (GitHub, the pusher, the index branch, the public
+# registry), run again after a failure that may pass (#2594): at most CI_RETRY_ATTEMPTS times in all (3), waiting
+# CI_RETRY_DELAY_SECONDS (30), then twice as long, between them. Zuul's own `attempts` retries a job only when its
+# pre-run fails or its node is lost, never after a run playbook failed, so the retry is here, step by step: every step
+# given to it is idempotent (ci/zuul/publish.md, "Retries and the operator's page"). Exit status 3 is a refusal (a
+# version released already, a tag at another commit), which no retry changes: returned at once, as is the last
+# attempt's status.
+retry() {
+  local attempts=${CI_RETRY_ATTEMPTS:-3} delay=${CI_RETRY_DELAY_SECONDS:-30} attempt=1 status
+  while :; do
+    status=0
+    "$@" || status=$?
+    if [ "$status" -eq 0 ] || [ "$status" -eq 3 ] || [ "$attempt" -ge "$attempts" ]; then return "$status"; fi
+    echo "retry: '$*' failed (exit $status), attempt $attempt of $attempts: again in ${delay}s" >&2
+    sleep "$delay"
+    attempt=$((attempt + 1)) delay=$((delay * 2))
+  done
+}
+
+# retry_publish <budget_seconds> <command...>: retry's attempts and backoff, bounded in all to <budget_seconds> (the
+# copy's per-copy limit, capped to the job's remaining push budget, ci/zuul/publish/budget.mjs). Passes each attempt's
+# remaining seconds in CI_PUBLISH_TIMEOUT_SECONDS (restoring the caller's value afterward), so retries never multiply a
+# hung copy past its per-copy limit or the job's timeout (#2482). Exit status 124 means the budget ran out.
+retry_publish() {
+  local budget=$1
+  shift
+  local attempts=${CI_RETRY_ATTEMPTS:-3} delay=${CI_RETRY_DELAY_SECONDS:-30} attempt=1 started=$SECONDS left status
+  local had_timeout=${CI_PUBLISH_TIMEOUT_SECONDS+x} prev_timeout=${CI_PUBLISH_TIMEOUT_SECONDS-}
+  while :; do
+    left=$((budget - (SECONDS - started)))
+    if [ "$left" -le 0 ]; then return 124; fi
+    export CI_PUBLISH_TIMEOUT_SECONDS=$left
+    status=0
+    "$@" || status=$?
+    if [ -n "$had_timeout" ]; then
+      export CI_PUBLISH_TIMEOUT_SECONDS=$prev_timeout
+    else
+      unset CI_PUBLISH_TIMEOUT_SECONDS
+    fi
+    if [ "$status" -eq 0 ] || [ "$status" -eq 3 ] || [ "$status" -eq 124 ]; then return "$status"; fi
+    left=$((budget - (SECONDS - started)))
+    if [ "$attempt" -ge "$attempts" ]; then
+      [ "$left" -le 0 ] && return 124
+      return "$status"
+    fi
+    if [ "$left" -le "$delay" ]; then
+      echo "retry: '$*' failed (exit $status), attempt $attempt of $attempts: stopping; ${left}s left of ${budget}s copy budget (next retry needs ${delay}s delay)" >&2
+      return 124
+    fi
+    echo "retry: '$*' failed (exit $status), attempt $attempt of $attempts: again in ${delay}s" >&2
+    sleep "$delay"
+    attempt=$((attempt + 1)) delay=$((delay * 2))
+  done
+}
+
 # outputs and output, and the image steps gate shares with these jobs.
 # shellcheck source=ci/zuul/steps.sh
 . ci/zuul/steps.sh
+
+# mirror_public <job> <started_at> <index_file> <record_count> <state_dir>: mirror every image in <index_file> to the
+# public registry one image at a time, checking the job's time budget before each copy and bounding each copy (with its
+# retries) to the remaining budget (#2482). Writes <state_dir>/mirror-copied and (on budget exhaustion)
+# <state_dir>/mirror-deferred and <state_dir>/budget-reason. Returns 0 when every image is mirrored, 124 ONLY when
+# stopped by the job time budget (writing mirror-deferred and budget-reason), or 1/other non-zero on a copy failure.
+mirror_public() {
+  local job=$1 started_at=$2 index_file=$3 record_count=$4 state_dir=$5
+  local list_file=$state_dir/mirror-list budget_file=$state_dir/mirror-budget out_file=$state_dir/mirror-out
+  local total=0 copied=0 exhausted=0 reason="" ref copy_timeout copy_capped status registry deferred_count
+  rm -f "$state_dir/mirror-copied" "$state_dir/mirror-deferred" "$list_file"
+  node ci/public-registry.mjs list "$index_file" > "$list_file"
+  if [ ! -s "$list_file" ]; then
+    registry=$(jq -er .registry ci/public-registry.json)
+    echo "$registry has every image the index lists (0); 0 copied now."
+    return 0
+  fi
+  total=$(wc -l < "$list_file" | tr -d '[:space:]')
+  while read -r ref; do
+    [ -n "$ref" ] || continue
+    if [ "$exhausted" -eq 1 ]; then
+      echo "$ref" >> "$state_dir/mirror-deferred"
+      continue
+    fi
+    [ -f "$state_dir/started-at" ] && started_at=$(cat "$state_dir/started-at")
+    node ci/zuul/publish/budget.mjs check --job "$job" --stage push --started-at "$started_at" --record-count "$record_count" > "$budget_file"
+    if [ "$(output "$budget_file" can_start)" != true ]; then
+      exhausted=1
+      reason=$(output "$budget_file" reason)
+      echo "$ref" >> "$state_dir/mirror-deferred"
+      continue
+    fi
+    copy_timeout=$(output "$budget_file" timeout)
+    copy_capped=$(output "$budget_file" capped)
+    status=0
+    retry_publish "$copy_timeout" outputs "$out_file" node ci/public-registry.mjs copy "$ref" || status=$?
+    if [ "$status" -eq 0 ]; then
+      if grep -q '^Published ' "$out_file"; then
+        copied=$((copied + 1))
+        echo "$ref" >> "$state_dir/mirror-copied"
+      fi
+    elif [ "$status" -eq 124 ] && [ "$copy_capped" = true ]; then
+      exhausted=1
+      reason="job timeout $(output "$budget_file" job_timeout)s (deploy/zuul/server/config/main.yaml): public mirror of $ref reached the remaining ${copy_timeout}s push budget (per-copy limit $(output "$budget_file" copy_limit)s)"
+      echo "$ref" >> "$state_dir/mirror-deferred"
+    else
+      echo "$job push: public mirror of $ref failed (exit $status)." >&2
+      [ "$status" -eq 124 ] && return 1
+      return "$status"
+    fi
+  done < "$list_file"
+  if [ "$exhausted" -eq 1 ]; then
+    printf '%s\n' "$reason" > "$state_dir/budget-reason"
+    deferred_count=$(wc -l < "$state_dir/mirror-deferred" | tr -d '[:space:]')
+    echo "$job push: public mirror stopped after copying $copied of $total image(s) (${reason}); deferring $deferred_count image(s) for a continuation run." >&2
+    return 124
+  fi
+  registry=$(jq -er .registry ci/public-registry.json)
+  echo "$registry has every image the index lists ($total); $copied copied now."
+}
+
+# promoted <file> <name>...: the gate's candidate of this commit's tree for these images (#2593, ci/image-candidate.mjs),
+# promoted into this job's own scratch repositories, `<name>=<image>` lines in <file>. aid-zuul-config's trusted lookup
+# wrote what it found to CI_IMAGE_CANDIDATES_FILE (ci/zuul/publish.md, "Promotion"). Without one, false while
+# ci/image-promotion.json lets post build the images itself; the job fails when it does not. When
+# CI_BUILD_TIMEOUT_SECONDS is set, promotion is bounded to that budget and returns 124 on timeout.
+promoted() {
+  local file=$1 required status=0
+  shift
+  if [ -n "${CI_IMAGE_CANDIDATES_FILE:-}" ] && [ -s "$CI_IMAGE_CANDIDATES_FILE" ]; then
+    if [ -n "${CI_BUILD_TIMEOUT_SECONDS:-}" ]; then
+      outputs "$file" timeout --kill-after=30 "$CI_BUILD_TIMEOUT_SECONDS" node ci/image-candidate.mjs promote "$CI_IMAGE_CANDIDATES_FILE" "$@" || status=$?
+    else
+      outputs "$file" node ci/image-candidate.mjs promote "$CI_IMAGE_CANDIDATES_FILE" "$@" || status=$?
+    fi
+    if [ "$status" -eq 0 ]; then
+      echo "Promoted $*, as the gate built and checked them from this commit's tree ($(output "$file" built_by)): nothing was built." >> "$GITHUB_STEP_SUMMARY"
+      return 0
+    fi
+    if [ "$status" -eq 124 ]; then
+      return 124
+    fi
+  fi
+  required=$(node ci/image-candidate.mjs required)
+  if [ "$required" = required=true ]; then
+    echo "publish: no candidate of $* from this commit's tree, and ci/image-promotion.json requires one: nothing is built after a merge (ci/zuul/publish.md, \"Promotion\")" >&2
+    exit 1
+  fi
+  echo "publish: no candidate of $* from this commit's tree: building it, while ci/image-promotion.json allows it" >&2
+  return 1
+}

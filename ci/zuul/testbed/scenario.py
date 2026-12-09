@@ -433,6 +433,10 @@ def layout_loads(bed):
            "the base job and AID's job library are loaded")
     # The nightly (#1350), once the config project has its periodic pipelines, one per time.
     _, pipelines = bed.zuul.get("/pipelines")
+    # Acceptance check specific to the maintenance activation under test.
+    triggers = {pipeline["name"]: pipeline["triggers"] for pipeline in pipelines}
+    for name in ("post", "periodic-scratch", "periodic-0200", "periodic-0300"):
+        expect(triggers.get(name) == [], f"{name} is loaded with zero automatic triggers")
     for name in ("periodic-0200", "periodic-0300"):
         if name not in {pipeline["name"] for pipeline in pipelines}:
             continue
